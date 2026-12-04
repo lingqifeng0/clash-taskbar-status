@@ -106,6 +106,7 @@ namespace ClashTaskbarStatus
         private readonly System.Windows.Forms.Timer uiTimer;
         private readonly ClashProbe probe;
         private readonly Dictionary<IntPtr, StatusOverlayWindow> overlays = new Dictionary<IntPtr, StatusOverlayWindow>();
+        private readonly Dictionary<IntPtr, int> confirmedCrowdedCounts = new Dictionary<IntPtr, int>();
         private readonly AppSettings settings;
         private readonly EventWaitHandle wakeEvent;
         private readonly Thread wakeThread;
@@ -183,7 +184,8 @@ namespace ClashTaskbarStatus
                 wakeThread.Start();
             }
 
-            uiTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            // Fast 200ms lightweight Z-order & occlusion guard keeps the overlay glued above the taskbar.
+            uiTimer = new System.Windows.Forms.Timer { Interval = 200 };
             uiTimer.Tick += delegate { OnTick(); };
             uiTimer.Start();
 
@@ -248,6 +250,7 @@ namespace ClashTaskbarStatus
             BeginUi(delegate {
                 ClearOverlays();
                 currentSlots = new List<TaskbarSlot>();
+                confirmedCrowdedCounts.Clear();
                 lightTaskbar = TaskbarTheme.IsLightTaskbar();
                 nextLayoutProbeUtc = DateTime.MinValue;
                 StartLayoutProbe();
@@ -272,7 +275,10 @@ namespace ClashTaskbarStatus
         private void TriggerImmediateRefresh(bool clearSlots, bool forceMetrics)
         {
             lightTaskbar = TaskbarTheme.IsLightTaskbar();
-            if (clearSlots) currentSlots = new List<TaskbarSlot>();
+            if (clearSlots) {
+                currentSlots = new List<TaskbarSlot>();
+                confirmedCrowdedCounts.Clear();
+            }
             nextStatusProbeUtc = DateTime.MinValue;
             nextLayoutProbeUtc = DateTime.MinValue;
             StartStatusProbe(forceMetrics);
@@ -324,19 +330,19 @@ namespace ClashTaskbarStatus
         {
             if (disposed || Interlocked.CompareExchange(ref layoutProbeRunning, 1, 0) != 0) return;
             bool includeSecondary = settings.ShowOnAllMonitors;
-            nextLayoutProbeUtc = DateTime.UtcNow.AddMilliseconds(currentSlots.Count == 0 ? 1500 : 2500);
+            nextLayoutProbeUtc = DateTime.UtcNow.AddMilliseconds(currentSlots.Count == 0 ? 700 : 3000);
 
             Thread t = new Thread(delegate() {
-                List<TaskbarSlot> found = null;
+                TaskbarProbeOutcome outcome = null;
                 bool themeLight = false;
                 try {
                     themeLight = TaskbarTheme.IsLightTaskbar();
-                    found = TaskbarLocator.FindSlots(
+                    outcome = TaskbarLocator.FindSlots(
                         includeSecondary,
                         StatusRenderer.PreferredWidthAt96Dpi,
                         StatusRenderer.CompactWidthAt96Dpi);
                 } catch (Exception) {
-                    found = new List<TaskbarSlot>();
+                    outcome = new TaskbarProbeOutcome();
                 } finally {
                     Interlocked.Exchange(ref layoutProbeRunning, 0);
                 }
@@ -344,11 +350,59 @@ namespace ClashTaskbarStatus
                 if (disposed) return;
                 BeginUi(delegate {
                     lightTaskbar = themeLight;
-                    currentSlots = found ?? new List<TaskbarSlot>();
+                    currentSlots = MergeSlots(currentSlots, outcome, includeSecondary);
                     RenderAllOverlays();
                 });
             }) { IsBackground = true };
             t.Start();
+        }
+
+        // Retains previously valid taskbar slots across transient UIA glitches so the overlay
+        // never vanishes for seconds when Explorer animates or drops a COM query.
+        private List<TaskbarSlot> MergeSlots(List<TaskbarSlot> existing, TaskbarProbeOutcome outcome, bool includeSecondary)
+        {
+            List<TaskbarSlot> merged = new List<TaskbarSlot>();
+            HashSet<IntPtr> added = new HashSet<IntPtr>();
+
+            if (outcome != null) {
+                foreach (TaskbarSlot slot in outcome.Slots) {
+                    merged.Add(slot);
+                    added.Add(slot.TaskbarHwnd);
+                    confirmedCrowdedCounts.Remove(slot.TaskbarHwnd);
+                }
+            }
+
+            if (existing != null) {
+                foreach (TaskbarSlot old in existing) {
+                    if (added.Contains(old.TaskbarHwnd)) continue;
+                    if (!includeSecondary && !old.IsPrimary) continue;
+                    if (!TaskbarLocator.IsTaskbarStillUsable(old.TaskbarHwnd)) {
+                        confirmedCrowdedCounts.Remove(old.TaskbarHwnd);
+                        continue;
+                    }
+
+                    bool uiaSucceeded = outcome != null && outcome.InspectedWithValidUia.Contains(old.TaskbarHwnd);
+                    if (!uiaSucceeded) {
+                        // UIA temporarily failed/returned empty: keep the working slot untouched.
+                        merged.Add(old);
+                        added.Add(old.TaskbarHwnd);
+                        continue;
+                    }
+
+                    int misses = 0;
+                    confirmedCrowdedCounts.TryGetValue(old.TaskbarHwnd, out misses);
+                    misses++;
+                    if (misses < 2) {
+                        confirmedCrowdedCounts[old.TaskbarHwnd] = misses;
+                        merged.Add(old);
+                        added.Add(old.TaskbarHwnd);
+                    } else {
+                        confirmedCrowdedCounts.Remove(old.TaskbarHwnd);
+                    }
+                }
+            }
+
+            return merged;
         }
 
         private void RenderAllOverlays()
@@ -370,17 +424,7 @@ namespace ClashTaskbarStatus
             foreach (TaskbarSlot slot in currentSlots) {
                 if (!overlays.ContainsKey(slot.TaskbarHwnd))
                     overlays[slot.TaskbarHwnd] = new StatusOverlayWindow();
-            }
-
-            HashSet<IntPtr> ownHandles = new HashSet<IntPtr>();
-            foreach (StatusOverlayWindow w in overlays.Values) {
-                if (!w.IsDisposed && w.IsHandleCreated) ownHandles.Add(w.Handle);
-            }
-
-            foreach (TaskbarSlot slot in currentSlots) {
-                StatusOverlayWindow window = overlays[slot.TaskbarHwnd];
-                window.Apply(slot, currentState, lightTaskbar, ownHandles);
-                if (!window.IsDisposed && window.IsHandleCreated) ownHandles.Add(window.Handle);
+                overlays[slot.TaskbarHwnd].Apply(slot, currentState, lightTaskbar);
             }
         }
 

@@ -26,6 +26,12 @@ namespace ClashTaskbarStatus
         public bool Compact;
     }
 
+    internal sealed class TaskbarProbeOutcome
+    {
+        public readonly List<TaskbarSlot> Slots = new List<TaskbarSlot>();
+        public readonly HashSet<IntPtr> InspectedWithValidUia = new HashSet<IntPtr>();
+    }
+
     internal static class TaskbarGapPlanner
     {
         internal static TaskbarSlot ComputeSlot(
@@ -50,7 +56,10 @@ namespace ClashTaskbarStatus
                 if (item == null) continue;
                 Rectangle b = item.Bounds;
                 if (b.Width < 8 || b.Height < Math.Max(14, taskbar.Height / 3)) continue;
-                if (b.Width > taskbar.Width * 0.48) continue;
+                // Ignore giant container wrappers that span a huge portion of the taskbar.
+                if (b.Width > taskbar.Width * 0.36 &&
+                    item.AutomationId.IndexOf("Search", StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
                 if (b.Right <= taskbar.Left || b.Left >= taskbar.Right) continue;
                 if (b.Bottom <= taskbar.Top || b.Top >= taskbar.Bottom) continue;
                 valid.Add(item);
@@ -69,11 +78,17 @@ namespace ClashTaskbarStatus
                     ? widgets.Bounds.Right + pad
                     : taskbar.Left + edgeMargin;
 
-                int rightLimit = taskbar.Right - edgeMargin;
+                int rightLimit = (start != null && start.Bounds.Left > leftEdge)
+                    ? start.Bounds.Left
+                    : (taskbar.Right - edgeMargin);
+
+                // Only shrink rightLimit for distinct controls strictly to the right of the Widgets area;
+                // ignore nested/overlapping sub-elements inside the Widgets button itself.
+                int minDistinctLeft = widgets != null ? (widgets.Bounds.Right + 2) : (taskbar.Left + edgeMargin);
                 foreach (TaskbarItem item in valid) {
                     if (widgets != null && ReferenceEquals(item, widgets)) continue;
-                    if (widgets != null && item.Bounds.Right <= widgets.Bounds.Right + 2) continue;
-                    if (item.Bounds.Left >= leftEdge - pad && item.Bounds.Left < rightLimit)
+                    if (widgets != null && item.Bounds.Left < minDistinctLeft) continue;
+                    if (item.Bounds.Left >= leftEdge && item.Bounds.Left < rightLimit)
                         rightLimit = item.Bounds.Left;
                 }
 
@@ -177,7 +192,7 @@ namespace ClashTaskbarStatus
             }
 
             int leftThreshold = taskbar.Left + (int)Math.Round(36.0 * scale);
-            int maxWidgetsRight = taskbar.Left + (int)Math.Round(taskbar.Width * 0.30);
+            int maxWidgetsRight = taskbar.Left + (int)Math.Round(taskbar.Width * 0.28);
             TaskbarItem candidate = null;
             foreach (TaskbarItem item in items) {
                 if (start != null && ReferenceEquals(item, start)) continue;
@@ -205,6 +220,11 @@ namespace ClashTaskbarStatus
 
     internal static class TaskbarLocator
     {
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const int DWMWA_CLOAKED = 14;
+
         private delegate bool EnumWindowCallback(IntPtr hwnd, IntPtr parameter);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -216,10 +236,14 @@ namespace ClashTaskbarStatus
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out NativeRect pvAttribute, int cbAttribute);
 
-        internal static List<TaskbarSlot> FindSlots(bool includeSecondary, int preferredWidthAt96Dpi, int compactWidthAt96Dpi)
+        internal static TaskbarProbeOutcome FindSlots(bool includeSecondary, int preferredWidthAt96Dpi, int compactWidthAt96Dpi)
         {
+            TaskbarProbeOutcome outcome = new TaskbarProbeOutcome();
             List<KeyValuePair<IntPtr, bool>> bars = new List<KeyValuePair<IntPtr, bool>>();
             EnumWindows(delegate(IntPtr hwnd, IntPtr ignored) {
                 if (!IsWindowVisible(hwnd)) return true;
@@ -233,7 +257,6 @@ namespace ClashTaskbarStatus
                 return true;
             }, IntPtr.Zero);
 
-            List<TaskbarSlot> slots = new List<TaskbarSlot>();
             foreach (KeyValuePair<IntPtr, bool> barEntry in bars) {
                 IntPtr hwnd = barEntry.Key;
                 bool isPrimary = barEntry.Value;
@@ -250,13 +273,16 @@ namespace ClashTaskbarStatus
                     int compW = (int)Math.Ceiling(compactWidthAt96Dpi * scale);
 
                     List<TaskbarItem> items = InspectTaskbarItems(hwnd);
-                    TaskbarSlot slot = TaskbarGapPlanner.ComputeSlot(hwnd, isPrimary, barRect, screenRect, dpi, items, prefW, compW);
-                    if (slot != null) slots.Add(slot);
+                    if (items.Count > 0) {
+                        outcome.InspectedWithValidUia.Add(hwnd);
+                        TaskbarSlot slot = TaskbarGapPlanner.ComputeSlot(hwnd, isPrimary, barRect, screenRect, dpi, items, prefW, compW);
+                        if (slot != null) outcome.Slots.Add(slot);
+                    }
                 } catch (ElementNotAvailableException) {
                 } catch (InvalidOperationException) {
                 } catch (COMException) { }
             }
-            return slots;
+            return outcome;
         }
 
         internal static bool IsTaskbarStillUsable(IntPtr taskbarHwnd)
@@ -268,10 +294,43 @@ namespace ClashTaskbarStatus
             return TaskbarGapPlanner.IsTaskbarUsable(bar, Screen.FromRectangle(bar).Bounds);
         }
 
+        internal static bool IsWindowCloaked(IntPtr hwnd)
+        {
+            try {
+                int cloaked;
+                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0)
+                    return cloaked != 0;
+            } catch (Exception) { }
+            return false;
+        }
+
+        internal static bool TryGetVisibleWindowRect(IntPtr hwnd, out Rectangle rect)
+        {
+            NativeRect raw;
+            try {
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out raw, Marshal.SizeOf(typeof(NativeRect))) == 0) {
+                    rect = Rectangle.FromLTRB(raw.Left, raw.Top, raw.Right, raw.Bottom);
+                    if (rect.Width > 0 && rect.Height > 0) return true;
+                }
+            } catch (Exception) { }
+
+            if (GetWindowRect(hwnd, out raw)) {
+                rect = Rectangle.FromLTRB(raw.Left, raw.Top, raw.Right, raw.Bottom);
+                return rect.Width > 0 && rect.Height > 0;
+            }
+            rect = Rectangle.Empty;
+            return false;
+        }
+
         internal static bool IsOccludedByFullscreenOrPopup(Rectangle slotBounds)
         {
             IntPtr fg = GetForegroundWindow();
-            if (fg == IntPtr.Zero || IsIconic(fg) || !IsWindowVisible(fg)) return false;
+            if (fg == IntPtr.Zero || IsIconic(fg) || !IsWindowVisible(fg) || IsWindowCloaked(fg))
+                return false;
+
+            int exStyle = GetWindowLong(fg, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TRANSPARENT) != 0)
+                return false;
 
             StringBuilder sb = new StringBuilder(128);
             GetClassName(fg, sb, sb.Capacity);
@@ -279,17 +338,21 @@ namespace ClashTaskbarStatus
             if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "Progman" || cls == "WorkerW")
                 return false;
 
-            NativeRect raw;
-            if (!GetWindowRect(fg, out raw)) return false;
-            Rectangle fgRect = Rectangle.FromLTRB(raw.Left, raw.Top, raw.Right, raw.Bottom);
+            Rectangle fgRect;
+            if (!TryGetVisibleWindowRect(fg, out fgRect)) return false;
             Rectangle screen = Screen.FromRectangle(slotBounds).Bounds;
 
-            // Hide when a fullscreen game or video covers the monitor.
+            return IsForegroundOccluding(cls, fgRect, screen, slotBounds);
+        }
+
+        internal static bool IsForegroundOccluding(string cls, Rectangle fgRect, Rectangle screen, Rectangle slotBounds)
+        {
+            // Hide when a real fullscreen game or video covers the entire monitor.
             if (fgRect.Left <= screen.Left + 2 && fgRect.Top <= screen.Top + 2 &&
                 fgRect.Right >= screen.Right - 2 && fgRect.Bottom >= screen.Bottom - 2)
                 return true;
 
-            // Hide when a Windows shell popup (Start menu, Widgets board, Search, context menu) overlaps the widget.
+            // Hide when a visible (non-cloaked) Shell flyout (Widgets board, Start menu, Search, context menu) overlaps our widget.
             if (IsShellPopupClass(cls) && fgRect.IntersectsWith(slotBounds))
                 return true;
 
@@ -322,32 +385,44 @@ namespace ClashTaskbarStatus
             AutomationElement root = AutomationElement.FromHandle(taskbarHwnd);
             if (root == null) return items;
 
+            // Use CacheRequest so all properties are fetched in a single atomic cross-process IPC call
+            // instead of hundreds of per-property roundtrips into explorer.exe.
+            CacheRequest cache = new CacheRequest();
+            cache.TreeScope = TreeScope.Element;
+            cache.Add(AutomationElement.AutomationIdProperty);
+            cache.Add(AutomationElement.ClassNameProperty);
+            cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.IsOffscreenProperty);
+            cache.Add(AutomationElement.BoundingRectangleProperty);
+
             Condition cond = new OrCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
 
-            AutomationElementCollection elements = root.FindAll(TreeScope.Descendants, cond);
-            foreach (AutomationElement el in elements) {
-                try {
-                    AutomationElement.AutomationElementInformation p = el.Current;
-                    if (p.IsOffscreen) continue;
-                    System.Windows.Rect r = p.BoundingRectangle;
-                    if (r.IsEmpty || double.IsNaN(r.X) || double.IsNaN(r.Y) || double.IsNaN(r.Width) || double.IsNaN(r.Height))
-                        continue;
-                    Rectangle rect = Rectangle.FromLTRB(
-                        (int)Math.Round(r.Left),
-                        (int)Math.Round(r.Top),
-                        (int)Math.Round(r.Right),
-                        (int)Math.Round(r.Bottom));
-                    items.Add(new TaskbarItem {
-                        AutomationId = p.AutomationId ?? "",
-                        ClassName = p.ClassName ?? "",
-                        Name = p.Name ?? "",
-                        Bounds = rect
-                    });
-                } catch (ElementNotAvailableException) {
-                } catch (InvalidOperationException) {
-                } catch (COMException) { }
+            using (cache.Activate()) {
+                AutomationElementCollection elements = root.FindAll(TreeScope.Descendants, cond);
+                foreach (AutomationElement el in elements) {
+                    try {
+                        AutomationElement.AutomationElementInformation p = el.Cached;
+                        if (p.IsOffscreen) continue;
+                        System.Windows.Rect r = p.BoundingRectangle;
+                        if (r.IsEmpty || double.IsNaN(r.X) || double.IsNaN(r.Y) || double.IsNaN(r.Width) || double.IsNaN(r.Height))
+                            continue;
+                        Rectangle rect = Rectangle.FromLTRB(
+                            (int)Math.Round(r.Left),
+                            (int)Math.Round(r.Top),
+                            (int)Math.Round(r.Right),
+                            (int)Math.Round(r.Bottom));
+                        items.Add(new TaskbarItem {
+                            AutomationId = p.AutomationId ?? "",
+                            ClassName = p.ClassName ?? "",
+                            Name = p.Name ?? "",
+                            Bounds = rect
+                        });
+                    } catch (ElementNotAvailableException) {
+                    } catch (InvalidOperationException) {
+                    } catch (COMException) { }
+                }
             }
             return items;
         }

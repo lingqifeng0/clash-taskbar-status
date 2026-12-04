@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -14,10 +13,7 @@ namespace ClashTaskbarStatus
         private const int WS_EX_LAYERED = 0x00080000;
         private const int WS_EX_NOACTIVATE = 0x08000000;
 
-        private const int GWL_EXSTYLE = -20;
         private const uint GW_HWNDPREV = 3;
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint ULW_ALPHA = 0x00000002;
@@ -53,7 +49,6 @@ namespace ClashTaskbarStatus
         [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr hObject);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-        [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         private Rectangle currentBounds;
         private ClashDisplayState lastState;
@@ -102,7 +97,7 @@ namespace ClashTaskbarStatus
             base.WndProc(ref m);
         }
 
-        internal void Apply(TaskbarSlot slot, ClashDisplayState state, bool lightTaskbar, HashSet<IntPtr> ownHandles)
+        internal void Apply(TaskbarSlot slot, ClashDisplayState state, bool lightTaskbar)
         {
             if (slot == null || state == null ||
                 !TaskbarLocator.IsTaskbarStillUsable(slot.TaskbarHwnd) ||
@@ -112,15 +107,16 @@ namespace ClashTaskbarStatus
             }
 
             Rectangle bounds = slot.SlotBounds;
+            bool wasHidden = !Visible;
             bool needRepaint = !hasPainted ||
-                !Visible ||
+                wasHidden ||
                 bounds != currentBounds ||
                 lastLightTheme != lightTaskbar ||
                 lastCompact != slot.Compact ||
                 lastDpi != slot.Dpi ||
                 !state.SameVisualAs(lastState);
 
-            if (!Visible) Show();
+            if (wasHidden) Show();
 
             if (needRepaint) {
                 using (Bitmap bmp = StatusRenderer.Render(state, bounds.Width, bounds.Height, slot.Dpi, lightTaskbar, slot.Compact)) {
@@ -134,30 +130,38 @@ namespace ClashTaskbarStatus
                 hasPainted = true;
             }
 
-            MaintainZOrder(slot.TaskbarHwnd, ownHandles);
+            EnsureAboveTaskbar(slot.TaskbarHwnd, wasHidden || needRepaint);
         }
 
-        internal void MaintainZOrder(IntPtr taskbarHwnd, HashSet<IntPtr> ownHandles)
+        private void EnsureAboveTaskbar(IntPtr taskbarHwnd, bool forceRaise)
         {
             if (!Visible || IsDisposed || taskbarHwnd == IntPtr.Zero) return;
 
-            IntPtr aboveTaskbar = GetWindow(taskbarHwnd, GW_HWNDPREV);
+            if (!forceRaise && IsWindowAbove(Handle, taskbarHwnd))
+                return;
+
+            // Always promote with HWND_TOPMOST instead of inserting after an arbitrary GW_HWNDPREV window:
+            // on Windows 11, GW_HWNDPREV above Shell_TrayWnd is often an invisible higher-Z-band Shell window,
+            // and inserting after a higher-band handle fails silently and traps the overlay behind the taskbar.
+            SetWindowPos(
+                Handle,
+                HWND_TOPMOST,
+                currentBounds.X,
+                currentBounds.Y,
+                currentBounds.Width,
+                currentBounds.Height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+
+        private static bool IsWindowAbove(IntPtr candidate, IntPtr reference)
+        {
+            IntPtr cursor = GetWindow(reference, GW_HWNDPREV);
             int guard = 0;
-            while (aboveTaskbar != IntPtr.Zero && ownHandles != null && ownHandles.Contains(aboveTaskbar) && guard++ < 16) {
-                if (aboveTaskbar == Handle) return; // Already sitting cleanly above the taskbar.
-                aboveTaskbar = GetWindow(aboveTaskbar, GW_HWNDPREV);
+            while (cursor != IntPtr.Zero && guard++ < 96) {
+                if (cursor == candidate) return true;
+                cursor = GetWindow(cursor, GW_HWNDPREV);
             }
-
-            if (aboveTaskbar == Handle) return;
-
-            IntPtr insertAfter = HWND_TOPMOST;
-            if (aboveTaskbar != IntPtr.Zero) {
-                int exStyle = GetWindowLong(aboveTaskbar, GWL_EXSTYLE);
-                if ((exStyle & WS_EX_TOPMOST) != 0)
-                    insertAfter = aboveTaskbar;
-            }
-
-            SetWindowPos(Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            return false;
         }
 
         private void ApplyBitmap(Bitmap bitmap, Point location)
